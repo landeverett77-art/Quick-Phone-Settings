@@ -36,25 +36,53 @@ public class MainActivity extends AppCompatActivity {
     private boolean syncing;
 
     private static final String[] LABELS = {
-            "Screen brightness", "Bluetooth", "Notifications", "Battery", "Display",
-            "Sounds & vibration", "Notifications on lock screen", "Location",
-            "Location scanning", "NXTPAPER mode"
+            "Adaptive brightness", "Bluetooth", "Pop-up notifications", "Battery saver", "Auto-rotate",
+            "Vibrate mode", "Lock screen notifications", "Location",
+            "Wi-Fi and Bluetooth scanning", "NXTPAPER mode"
     };
+    private final TextView[] names = new TextView[10];
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("qps_profile", Context.MODE_PRIVATE);
         captureSystemBaseline();
+        getWindow().setStatusBarColor(Color.parseColor("#0D1117"));
+        getWindow().setNavigationBarColor(Color.parseColor("#0D1117"));
         setContentView(buildFullScreenUi());
         wireActions();
         refreshPermissionBanner();
+        refreshRows();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         refreshPermissionBanner();
+        refreshRows();
+    }
+
+    private boolean hasSecure() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_SECURE_SETTINGS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    // null means the row's switch can work
+    private String blockedReason(int i) {
+        if (i == 9) return "Change in Settings";
+        if (i == 1) return canControlBluetooth() ? null : "Change in Settings";
+        if (i == 5) return null;
+        if (i == 0 || i == 4) return Settings.System.canWrite(this) ? null : "Needs permission";
+        return hasSecure() ? null : "Needs permission";
+    }
+
+    private void refreshRows() {
+        for (int i = 0; i < LABELS.length; i++) {
+            String why = blockedReason(i);
+            names[i].setText(why == null ? LABELS[i] : LABELS[i] + "\n" + why);
+            switches[i].setEnabled(why == null);
+            switches[i].setAlpha(why == null ? 1f : 0.4f);
+        }
     }
 
     private int dp(int v) {
@@ -119,6 +147,13 @@ public class MainActivity extends AppCompatActivity {
         header.addView(closeBtn, closeLp);
         root.addView(header);
 
+        TextView hint = new TextView(this);
+        hint.setText("The top switch applies the rows you turn on.");
+        hint.setTextColor(Color.parseColor("#8B949E"));
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        hint.setPadding(0, 0, 0, dp(10));
+        root.addView(hint);
+
         // Permission banner
         permBanner = new TextView(this);
         permBanner.setTextColor(Color.parseColor("#58A6FF"));
@@ -148,10 +183,10 @@ public class MainActivity extends AppCompatActivity {
             pill.setTextColor(Color.parseColor("#E6EDF3"));
             pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
             pill.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-            pill.setPadding(dp(14), dp(7), dp(14), dp(7));
-            pill.setBackground(createPillBackground(Color.parseColor("#161B22"), Color.parseColor("#388BFD")));
+            pill.setPadding(0, dp(7), dp(14), dp(7));
             pill.setOnClickListener(v -> openOptionCard(idx));
 
+            names[i] = pill;
             switches[i] = createStyledSwitch();
             row.addView(pill);
             row.addView(new Space(this), new LinearLayout.LayoutParams(0, 0, 1f));
@@ -165,7 +200,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void wireActions() {
-        boolean isMasterOn = prefs.getBoolean("master_profile_on", true);
+        boolean isMasterOn = prefs.getBoolean("master_profile_on", false);
         masterSwitch.setChecked(isMasterOn);
 
         for (int i = 0; i < switches.length; i++) {
@@ -173,8 +208,11 @@ public class MainActivity extends AppCompatActivity {
             switches[i].setChecked(isMasterOn && prefs.getBoolean("sw_" + idx, false));
             switches[i].setOnCheckedChangeListener((btn, checked) -> {
                 if (syncing) return;
-                if (masterSwitch.isChecked()) {
-                    prefs.edit().putBoolean("sw_" + idx, checked).apply();
+                prefs.edit().putBoolean("sw_" + idx, checked).apply();
+                if (!masterSwitch.isChecked()) {
+                    // Turning the master on applies every saved row
+                    if (checked) masterSwitch.setChecked(true);
+                    return;
                 }
                 applySystemSetting(idx, checked);
             });
@@ -188,7 +226,7 @@ public class MainActivity extends AppCompatActivity {
                 syncing = true;
                 switches[i].setChecked(target);
                 syncing = false;
-                if (target) applySystemSetting(i, true);
+                if (target && blockedReason(i) == null) applySystemSetting(i, true);
             }
             if (!checked) revertToSystemSettingsManager();
         });
@@ -214,13 +252,16 @@ public class MainActivity extends AppCompatActivity {
         permBanner.setVisibility(View.VISIBLE);
         permBanner.setText(!canWriteSys
                 ? "Step 1: Tap here to allow Modify System Settings"
-                : "Step 2: Run 'adb shell pm grant com.quickphonesettings android.permission.WRITE_SECURE_SETTINGS'");
+                : "Step 2: Run 'adb shell pm grant com.quickphonesettings android.permission.WRITE_SECURE_SETTINGS' (tap to copy)");
         permBanner.setOnClickListener(v -> {
             if (!canWriteSys && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
                         Uri.parse("package:" + getPackageName())));
             } else {
-                Toast.makeText(this, "Grant WRITE_SECURE_SETTINGS via ADB", Toast.LENGTH_LONG).show();
+                ((android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE))
+                        .setPrimaryClip(android.content.ClipData.newPlainText("adb command",
+                                "adb shell pm grant com.quickphonesettings android.permission.WRITE_SECURE_SETTINGS"));
+                Toast.makeText(this, "Command copied", Toast.LENGTH_SHORT).show();
             }
         });
     }
@@ -259,21 +300,19 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void captureSystemBaseline() {
-        if (prefs.getBoolean("has_baseline", false)) return;
         // Don't snapshot while the profile is off; capture when it's switched on
-        if (!prefs.getBoolean("master_profile_on", true)) return;
+        if (!prefs.getBoolean("master_profile_on", false)) return;
 
         SharedPreferences.Editor ed = prefs.edit();
         for (String[] s : SETTINGS) {
+            if (prefs.contains("base_" + s[2])) continue;
             String value = readSetting(s[1], s[2]);
             if (value != null) ed.putString("base_" + s[2], value);
-            else ed.remove("base_" + s[2]);
         }
         AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-        ed.putInt("base_ringer", am.getRingerMode());
+        if (!prefs.contains("base_ringer")) ed.putInt("base_ringer", am.getRingerMode());
         BluetoothAdapter bt = BluetoothAdapter.getDefaultAdapter();
-        if (bt != null && canControlBluetooth()) ed.putBoolean("base_bt", bt.isEnabled());
-        else ed.remove("base_bt");
+        if (!prefs.contains("base_bt") && bt != null && canControlBluetooth()) ed.putBoolean("base_bt", bt.isEnabled());
         ed.putBoolean("has_baseline", true).apply();
     }
 
@@ -338,6 +377,7 @@ public class MainActivity extends AppCompatActivity {
         }
         // Keep the snapshot if anything failed, so it can be retried
         if (allRestored) ed.putBoolean("has_baseline", false);
+        else Toast.makeText(this, "Some settings were not restored", Toast.LENGTH_LONG).show();
         ed.apply();
     }
 
@@ -354,10 +394,17 @@ public class MainActivity extends AppCompatActivity {
                 Settings.ACTION_LOCATION_SOURCE_SETTINGS,
                 Settings.ACTION_DISPLAY_SETTINGS
         };
+        if (blockedReason(index) != null) {
+            startActivity(new Intent(screens[index]));
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle(LABELS[index])
                 .setPositiveButton("On", (d, w) -> activateRowToggle(index))
-                .setNegativeButton("Off", (d, w) -> switches[index].setChecked(false))
+                .setNegativeButton("Off", (d, w) -> {
+                    prefs.edit().putBoolean("sw_" + index, false).apply();
+                    switches[index].setChecked(false);
+                })
                 .setNeutralButton("Settings", (d, w) -> startActivity(new Intent(screens[index])))
                 .show();
     }
